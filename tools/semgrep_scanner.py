@@ -71,7 +71,7 @@ def run_semgrep(
     try:
         result = subprocess.run(
             ["semgrep", "--config", ruleset, "--json", "--quiet", "--no-git-ignore",
-             "--metrics=off", tmp_path],
+             "--metrics=off", "--disable-version-check", tmp_path],
             capture_output=True, text=True, timeout=60,
         )
         # 0 = clean, 1 = findings (with --error); anything else, or no JSON, means

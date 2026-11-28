@@ -132,20 +132,28 @@ def test_semgrep():
     from tools.semgrep_scanner import run_semgrep
     from graph.state import Language
 
-    issues = run_semgrep("app.py", VULNERABLE_CODE, Language.PYTHON)
+    problems: list[str] = []
+    issues = run_semgrep("app.py", VULNERABLE_CODE, Language.PYTHON, problems)
     logger.info("  Semgrep found %d issue(s)", len(issues))
     if issues:
         ok(f"Semgrep found {len(issues)} issue(s)")
+    elif problems:
+        # Semgrep did not actually scan (not installed / no network for rules).
+        # Not a failure of CodeGuardian, but never report it as a clean result.
+        for p in problems:
+            logger.warning("%s~ SKIP%s  %s", YELLOW, RESET, p)
     else:
-        logger.warning("%s~ SKIP%s  Semgrep not installed or no rules matched", YELLOW, RESET)
+        logger.warning("%s~ NOTE%s  Semgrep ran but no rules matched", YELLOW, RESET)
 
 
 def test_codebert():
-    section("Tool: codebert_classifier")
+    section("Tool: codebert_classifier (ML layer) and heuristic layer")
     from tools.pr_parser import extract_python_functions
-    from tools.codebert_classifier import classify_functions, _heuristic_score
+    from tools.codebert_classifier import (
+        classify_functions, heuristic_findings, _heuristic_score,
+    )
 
-    # Test heuristic scorer directly on the full code
+    # The regex heuristic is a separate, opt-in layer (ENABLE_HEURISTIC_SCANNER).
     score, categories = _heuristic_score(VULNERABLE_CODE)
     logger.info("  Heuristic score: %.2f  categories: %s", score, categories)
     assert score >= 0.5, f"Heuristic score too low ({score}) -- check _VULN_PATTERNS"
@@ -153,18 +161,17 @@ def test_codebert():
 
     funcs = extract_python_functions(VULNERABLE_CODE)
     assert len(funcs) > 0, "No functions extracted -- fix pr_parser first"
-    logger.info("  Classifying %d function(s)...", len(funcs))
 
-    issues = classify_functions("app.py", funcs)
-    logger.info("  CodeBERT found %d issue(s)", len(issues))
-    for i in issues:
-        logger.info("    [%s] %s (line %d)", i["severity"], i["category"], i["line"])
+    found = heuristic_findings("app.py", funcs)
+    logger.info("  Heuristic layer found %d issue(s)", len(found))
+    assert found, f"Heuristic layer found 0 issues across {len(funcs)} functions"
+    assert {i["source"] for i in found} == {"heuristic"}, "Heuristic findings must not claim to be CodeBERT"
+    ok(f"Heuristic layer found {len(found)} issue(s), labelled source='heuristic'")
 
-    assert len(issues) > 0, (
-        f"CodeBERT heuristics found 0 issues across {len(funcs)} functions.\n"
-        f"  Functions: {[f['name'] for f in funcs]}"
-    )
-    ok(f"CodeBERT found {len(issues)} issue(s)")
+    # Without USE_FINETUNED_MODEL the CodeBERT layer must not emit anything.
+    if os.getenv("USE_FINETUNED_MODEL", "false").lower() != "true":
+        assert classify_functions("app.py", funcs) == [], "CodeBERT layer must be silent when disabled"
+        ok("CodeBERT layer is silent unless USE_FINETUNED_MODEL=true")
 
 
 def test_quality_analyzer():
@@ -209,7 +216,7 @@ def test_full_pipeline():
     for sev in ("critical", "high", "medium", "low"):
         logger.info("    %-10s %d", sev, report.get("severity_breakdown", {}).get(sev, 0))
 
-    assert report["verdict"] in ("approve", "comment", "request_changes")
+    assert report["verdict"] in ("approve", "comment", "request_changes", "incomplete")
     ok("Verdict is valid")
 
     real = [i for i in state.get("security_issues", []) if not i.get("false_positive")]

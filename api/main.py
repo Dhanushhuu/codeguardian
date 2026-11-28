@@ -99,21 +99,23 @@ _jobs_lock = threading.Lock()
 _FINISHED = ("complete", "failed")
 
 
-def _prune_jobs_locked() -> None:
+def _prune_jobs_locked(reserve: int = 0) -> None:
+    """Drops expired finished jobs, then the oldest finished jobs until there is room for ``reserve`` more."""
     now = time.time()
     for rid in [r for r, j in _jobs.items()
                 if j["status"] in _FINISHED and now - j["updated"] > JOB_TTL_SECONDS]:
         _jobs.pop(rid, None)
-    if len(_jobs) > MAX_JOBS:                       # still too many → drop oldest finished
+    overflow = len(_jobs) + reserve - MAX_JOBS
+    if overflow > 0:                                # still too many → drop oldest finished
         finished = sorted((j["updated"], r) for r, j in _jobs.items() if j["status"] in _FINISHED)
-        for _, rid in finished[: len(_jobs) - MAX_JOBS]:
+        for _, rid in finished[:overflow]:
             _jobs.pop(rid, None)
 
 
 def _create_job(pr_url: str = "") -> str:
     """Registers a queued job, or raises 429 if too many reviews are already in flight."""
     with _jobs_lock:
-        _prune_jobs_locked()
+        _prune_jobs_locked(reserve=1)
         active = sum(1 for j in _jobs.values() if j["status"] not in _FINISHED)
         if active >= MAX_ACTIVE_REVIEWS:
             raise HTTPException(status_code=429, detail="Too many reviews in progress — retry shortly")
