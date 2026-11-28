@@ -24,6 +24,8 @@ class Verdict(str, Enum):
     APPROVE          = "approve"
     REQUEST_CHANGES  = "request_changes"
     COMMENT          = "comment"
+    # Nothing (or not enough) could be analysed — never silently "approve".
+    INCOMPLETE       = "incomplete"
 
 
 class Language(str, Enum):
@@ -56,6 +58,8 @@ class ParsedFile(BaseModel):
     deletions:     int
     functions:     list[dict[str, Any]] = Field(default_factory=list)
     ast_available: bool = False
+    # New-file line numbers touched by the PR (empty = unknown / whole file).
+    changed_lines: list[int] = Field(default_factory=list)
 
 
 # ─── Issue models ─────────────────────────────────────────────────────────────
@@ -95,6 +99,7 @@ class CodeFix(BaseModel):
     fixed:       str
     explanation: str
     validated:   bool = False
+    validation_note: Optional[str] = None
 
 
 class GeneratedTest(BaseModel):
@@ -126,6 +131,10 @@ class ReviewReport(BaseModel):
     files_reviewed:     int
     github_comment_url: Optional[str] = None
     pdf_path:           Optional[str] = None
+    # Things the reader must know to trust (or distrust) this report:
+    # scanner failures, truncated input, skipped files, LLM stages that did not run.
+    warnings:           list[str] = Field(default_factory=list)
+    files_skipped:      list[str] = Field(default_factory=list)
 
 
 # ─── LangGraph shared state ───────────────────────────────────────────────────
@@ -161,6 +170,9 @@ class ReviewState(TypedDict):
     # Final output
     report: Optional[dict]
     error:  Optional[str]
+
+    # Non-fatal problems collected by any node (parallel nodes both write → reducer)
+    warnings: Annotated[list[str], operator.add]
 
     # Events — written by EVERY node including parallel ones → must use
     # Annotated so LangGraph merges instead of overwriting/crashing

@@ -40,11 +40,21 @@ _CWE_MAP: dict[str, str] = {
 }
 
 
-def run_bandit(filename: str, source_code: str) -> list[dict[str, Any]]:
+def run_bandit(
+    filename: str,
+    source_code: str,
+    errors: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """
     Runs Bandit on source_code and returns SecurityIssue-compatible dicts.
+
+    If ``errors`` is given, a human-readable message is appended whenever Bandit
+    could not do its job (not installed, crashed, timed out, bad output, or the
+    file could not be parsed). An empty result together with an entry in
+    ``errors`` means "not scanned", NOT "clean".
     """
     issues: list[dict] = []
+    problems: list[str] = errors if errors is not None else []
 
     with tempfile.NamedTemporaryFile(
         suffix=".py", mode="w", delete=False, encoding="utf-8"
@@ -59,9 +69,13 @@ def run_bandit(filename: str, source_code: str) -> list[dict[str, Any]]:
         )
         if result.returncode not in (0, 1):
             logger.warning("Bandit exited with code %d: %s", result.returncode, result.stderr)
+            problems.append(f"Bandit failed on {filename} (exit code {result.returncode})")
             return issues
 
         raw = json.loads(result.stdout or "{}")
+        for err in raw.get("errors", []) or []:
+            reason = str(err.get("reason", "unknown error"))[:120]
+            problems.append(f"Bandit could not analyse {filename}: {reason}")
         for finding in raw.get("results", []):
             test_id = finding.get("test_id", "")
             sev_str = finding.get("issue_severity", "LOW").upper()
@@ -80,12 +94,18 @@ def run_bandit(filename: str, source_code: str) -> list[dict[str, Any]]:
 
     except subprocess.TimeoutExpired:
         logger.error("Bandit timed out on %s", filename)
+        problems.append(f"Bandit timed out on {filename}")
     except json.JSONDecodeError as exc:
         logger.error("Bandit JSON parse error: %s", exc)
+        problems.append(f"Bandit produced unreadable output for {filename}")
     except FileNotFoundError:
         logger.error("Bandit not installed. Run: pip install bandit")
+        problems.append("Bandit is not installed — Python static analysis did not run")
     finally:
-        os.unlink(tmp_path)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
     logger.debug("Bandit found %d issue(s) in %s", len(issues), filename)
     return issues

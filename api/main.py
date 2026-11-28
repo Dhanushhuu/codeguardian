@@ -1,5 +1,3 @@
-
-
 from __future__ import annotations
 
 import asyncio
@@ -8,15 +6,19 @@ import hmac
 import json
 import logging
 import os
+import re
+import threading
+import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncGenerator
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request, BackgroundTasks
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 load_dotenv()
 
@@ -26,38 +28,148 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+# ─── Configuration (read per call so tests/deployments can change env vars) ───
+
+def _api_key() -> str:
+    return os.getenv("CODEGUARDIAN_API_KEY", "")
+
+
+def _cors_origins() -> list[str]:
+    raw = os.getenv("CORS_ALLOW_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+    return [o.strip() for o in raw.split(",") if o.strip()]
+
+
+MAX_FILES            = int(os.getenv("MAX_FILES", "50"))
+MAX_FILE_CHARS       = int(os.getenv("MAX_FILE_CHARS", "500000"))
+MAX_PR_FILES         = int(os.getenv("MAX_PR_FILES", "100"))
+JOB_TTL_SECONDS      = int(os.getenv("JOB_TTL_SECONDS", "3600"))
+MAX_JOBS             = int(os.getenv("MAX_JOBS", "200"))
+MAX_ACTIVE_REVIEWS   = int(os.getenv("MAX_ACTIVE_REVIEWS", "4"))
+
+_SUPPORTED_LANGS = {"python", "javascript", "typescript", "jsx", "tsx", "unknown"}
+_REPO_RE   = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+/?$")
+_GITHUB_FILE_HOSTS = ("https://raw.githubusercontent.com/", "https://github.com/")
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if not _api_key():
+        logger.warning(
+            "CODEGUARDIAN_API_KEY is not set: review endpoints are OPEN (fine for local "
+            "development only) and POST /review will NOT post GitHub comments."
+        )
+    if not os.getenv("GITHUB_WEBHOOK_SECRET"):
+        logger.warning("GITHUB_WEBHOOK_SECRET is not set: POST /webhook/github is disabled.")
+    yield
+
+
 app = FastAPI(
     title="CodeGuardian",
     description="Autonomous Code Security & Quality Review Agent",
-    version="1.0.0",
+    version="1.1.0",
+    lifespan=_lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins(),
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
 
-# ─── In-memory job store (replace with Redis for production) ──────────────────
 
-_jobs: dict[str, dict[str, Any]] = {}   # review_id → state dict
+# ─── Authentication ───────────────────────────────────────────────────────────
+
+async def require_api_key(request: Request) -> None:
+    """If CODEGUARDIAN_API_KEY is configured, every guarded route needs a matching X-API-Key."""
+    key = _api_key()
+    if not key:
+        return
+    supplied = request.headers.get("X-API-Key", "")
+    if not hmac.compare_digest(supplied.encode(), key.encode()):
+        raise HTTPException(status_code=401, detail="Missing or invalid API key")
+
+
+# ─── In-memory job store (single process; swap for Redis/SQLite to scale out) ─
+
+_jobs: dict[str, dict[str, Any]] = {}
+_jobs_lock = threading.Lock()
+_FINISHED = ("complete", "failed")
+
+
+def _prune_jobs_locked() -> None:
+    now = time.time()
+    for rid in [r for r, j in _jobs.items()
+                if j["status"] in _FINISHED and now - j["updated"] > JOB_TTL_SECONDS]:
+        _jobs.pop(rid, None)
+    if len(_jobs) > MAX_JOBS:                       # still too many → drop oldest finished
+        finished = sorted((j["updated"], r) for r, j in _jobs.items() if j["status"] in _FINISHED)
+        for _, rid in finished[: len(_jobs) - MAX_JOBS]:
+            _jobs.pop(rid, None)
+
+
+def _create_job(pr_url: str = "") -> str:
+    """Registers a queued job, or raises 429 if too many reviews are already in flight."""
+    with _jobs_lock:
+        _prune_jobs_locked()
+        active = sum(1 for j in _jobs.values() if j["status"] not in _FINISHED)
+        if active >= MAX_ACTIVE_REVIEWS:
+            raise HTTPException(status_code=429, detail="Too many reviews in progress — retry shortly")
+        review_id = str(uuid.uuid4())
+        now = time.time()
+        _jobs[review_id] = {
+            "status": "queued", "pr_url": pr_url, "events": [], "state": None,
+            "error": None, "created": now, "updated": now,
+        }
+        return review_id
+
+
+def _update_job(review_id: str, **fields: Any) -> None:
+    with _jobs_lock:
+        job = _jobs.get(review_id)
+        if job is not None:
+            job.update(fields)
+            job["updated"] = time.time()
+
+
+def _add_event(review_id: str, agent: str, message: str) -> None:
+    with _jobs_lock:
+        job = _jobs.get(review_id)
+        if job is not None:
+            job["events"].append({"agent": agent, "message": message, "ts": time.time()})
+            job["updated"] = time.time()
+
+
+def _get_job(review_id: str) -> dict[str, Any]:
+    with _jobs_lock:
+        job = _jobs.get(review_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Review not found")
+        return {**job, "events": list(job["events"])}      # snapshot
 
 
 # ─── Request / response models ────────────────────────────────────────────────
 
 class PRFileRequest(BaseModel):
-    filename:  str
-    language:  str = "python"
-    content:   str
-    patch:     str = ""
+    filename:  str = Field(min_length=1, max_length=500)
+    language:  str = "unknown"      # hint only; the file extension wins (see tools/pr_parser.py)
+    content:   str = Field(max_length=MAX_FILE_CHARS)
+    patch:     str = Field(default="", max_length=MAX_FILE_CHARS)
     additions: int = 0
     deletions: int = 0
 
+    @field_validator("language")
+    @classmethod
+    def _normalise_language(cls, v: str) -> str:
+        v = (v or "").strip().lower()
+        return v if v in _SUPPORTED_LANGS else "unknown"
+
 
 class ReviewRequest(BaseModel):
-    files:  list[PRFileRequest]
-    pr_url: str = ""   # optional — if provided, posts GitHub comment
+    files:  list[PRFileRequest] = Field(min_length=1, max_length=MAX_FILES)
+    pr_url: str = Field(default="", max_length=300)   # optional; see POST /review
 
 
 class ReviewResponse(BaseModel):
@@ -67,251 +179,304 @@ class ReviewResponse(BaseModel):
 
 # ─── Background review runner ─────────────────────────────────────────────────
 
-def _run_review_sync(review_id: str, files: list[dict], pr_url: str = "") -> None:
-    """Runs the full pipeline synchronously in a background thread."""
+def _run_review_sync(review_id: str, files: list[dict], pr_url: str = "", post_comment: bool = False) -> None:
+    """Runs the full pipeline synchronously in a worker thread."""
     from graph.pipeline import run_review
 
-    _jobs[review_id]["status"] = "running"
+    _update_job(review_id, status="running")
     try:
-        state = run_review(files, pr_url=pr_url)
-        _jobs[review_id].update({
-            "status": "complete",
-            "state":  state,
-        })
-        logger.info("Review %s complete", review_id)
-    except Exception as exc:
-        logger.exception("Review %s failed: %s", review_id, exc)
-        _jobs[review_id].update({
-            "status": "failed",
-            "error":  str(exc),
-        })
+        state = run_review(
+            files,
+            pr_url=pr_url,
+            on_event=lambda ev: _add_event(review_id, ev.get("agent", "pipeline"), ev.get("message", "")),
+            post_comment=post_comment,
+        )
+    except Exception as exc:                        # run_review catches its own; belt and braces
+        logger.exception("Review %s crashed: %s", review_id, exc)
+        _update_job(review_id, status="failed", error=f"{type(exc).__name__}: {exc}")
+        return
+
+    # Keep only what the API serves — never the submitted source code.
+    slim_state = {
+        "report":   state.get("report"),
+        "error":    state.get("error"),
+        "warnings": state.get("warnings", []),
+    }
+    if state.get("error") or not state.get("report"):
+        err = state.get("error") or "Pipeline produced no report"
+        logger.error("Review %s failed: %s", review_id, err)
+        _update_job(review_id, status="failed", error=err, state=slim_state)
+        return
+
+    _update_job(review_id, status="complete", state=slim_state)
+    logger.info("Review %s complete", review_id)
 
 
-async def _run_review_async(review_id: str, files: list[dict], pr_url: str = "") -> None:
-    loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, _run_review_sync, review_id, files, pr_url)
+async def _run_review_async(review_id: str, files: list[dict], pr_url: str = "", post_comment: bool = False) -> None:
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, _run_review_sync, review_id, files, pr_url, post_comment)
 
 
 # ─── Webhook signature verification ──────────────────────────────────────────
 
 def _verify_github_signature(payload: bytes, signature_header: str | None) -> bool:
+    """Fail closed: without a configured secret nothing can be verified, so nothing is accepted."""
     secret = os.getenv("GITHUB_WEBHOOK_SECRET", "")
     if not secret:
-        logger.warning("GITHUB_WEBHOOK_SECRET not set — skipping signature verification")
-        return True
+        return False
     if not signature_header or not signature_header.startswith("sha256="):
         return False
-    expected = "sha256=" + hmac.new(
-        secret.encode(), payload, digestmod=hashlib.sha256
-    ).hexdigest()
+    expected = "sha256=" + hmac.new(secret.encode(), payload, digestmod=hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature_header)
+
+
+def _repo_allowed(repo_full: str) -> bool:
+    raw = os.getenv("GITHUB_ALLOWED_REPOS", "").strip()
+    if not raw:
+        return True
+    return repo_full.lower() in {r.strip().lower() for r in raw.split(",") if r.strip()}
 
 
 # ─── Routes ───────────────────────────────────────────────────────────────────
 
 @app.get("/", tags=["Health"])
 async def root():
-    return {"service": "CodeGuardian", "status": "ok", "version": "1.0.0"}
+    return {
+        "service": "CodeGuardian",
+        "status": "ok",
+        "version": app.version,
+        "auth_required": bool(_api_key()),
+        "webhook_enabled": bool(os.getenv("GITHUB_WEBHOOK_SECRET")),
+    }
+
+
+class PRFetchError(Exception):
+    """The PR's files could not be retrieved from GitHub."""
 
 
 @app.post("/webhook/github", tags=["Webhook"])
 async def github_webhook(request: Request, background_tasks: BackgroundTasks):
     """
-    Receives GitHub PR webhook events.
-    Triggers a review on PR opened / synchronize / reopened.
+    Receives GitHub PR webhook events and reviews the PR on opened / synchronize /
+    reopened. Requires GITHUB_WEBHOOK_SECRET; requests are rejected without it.
     """
-    payload_bytes = await request.body()
-    sig           = request.headers.get("X-Hub-Signature-256")
+    if not os.getenv("GITHUB_WEBHOOK_SECRET"):
+        raise HTTPException(status_code=503, detail="Webhook disabled: GITHUB_WEBHOOK_SECRET is not configured")
 
-    if not _verify_github_signature(payload_bytes, sig):
+    payload_bytes = await request.body()
+    if not _verify_github_signature(payload_bytes, request.headers.get("X-Hub-Signature-256")):
         raise HTTPException(status_code=401, detail="Invalid webhook signature")
 
     event = request.headers.get("X-GitHub-Event", "")
     if event != "pull_request":
         return {"message": f"Ignored event: {event}"}
 
-    payload = json.loads(payload_bytes)
-    action  = payload.get("action", "")
+    try:
+        payload = json.loads(payload_bytes)
+        if not isinstance(payload, dict):
+            raise ValueError("payload is not an object")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Malformed JSON payload")
 
+    action = payload.get("action", "")
     if action not in ("opened", "synchronize", "reopened"):
         return {"message": f"Ignored PR action: {action}"}
 
-    pr      = payload.get("pull_request", {})
-    pr_url  = pr.get("html_url", "")
+    pr     = payload.get("pull_request") or {}
+    repo   = payload.get("repository") or {}
+    pr_url = str(pr.get("html_url", ""))
+    repo_full = str(repo.get("full_name", ""))
 
-    # Fetch changed files from the PR diff
-    files_raw: list[dict] = []
-    for f in payload.get("pull_request", {}).get("files", []):
-        files_raw.append({
-            "filename":  f.get("filename", ""),
-            "language":  "python",     # parser will detect properly
-            "content":   f.get("contents_url", ""),  # fetched below
-            "patch":     f.get("patch", ""),
-            "additions": f.get("additions", 0),
-            "deletions": f.get("deletions", 0),
-        })
+    if not _PR_URL_RE.match(pr_url) or not _REPO_RE.match(repo_full):
+        raise HTTPException(status_code=400, detail="Payload is missing a valid pull request / repository")
+    if not _repo_allowed(repo_full):
+        logger.warning("Webhook ignored for repository not in GITHUB_ALLOWED_REPOS: %s", repo_full)
+        return {"message": "Ignored: repository is not allowed"}
 
-    if not files_raw:
-        # GitHub webhook doesn't include file content — fetch via API
-        files_raw = await _fetch_pr_files(pr, payload.get("repository", {}))
+    review_id = _create_job(pr_url)            # may raise 429
+    try:
+        files_raw = await _fetch_pr_files(pr, repo)
+    except PRFetchError as exc:
+        logger.error("Webhook: %s", exc)
+        _update_job(review_id, status="failed", error=str(exc))
+        raise HTTPException(status_code=502, detail="Could not fetch the pull request's files from GitHub")
 
-    review_id = str(uuid.uuid4())
-    _jobs[review_id] = {"status": "queued", "pr_url": pr_url}
-
-    background_tasks.add_task(_run_review_async, review_id, files_raw, pr_url)
-    logger.info("Queued review %s for PR %s", review_id, pr_url)
-
+    background_tasks.add_task(_run_review_async, review_id, files_raw, pr_url, True)
+    logger.info("Queued review %s for PR %s (%d file(s))", review_id, pr_url, len(files_raw))
     return ReviewResponse(review_id=review_id, status="queued")
 
 
 async def _fetch_pr_files(pr: dict, repo: dict) -> list[dict]:
-    """Fetches actual file contents from GitHub API for a PR."""
+    """
+    Fetches the PR's changed files (paginated) and their contents from GitHub.
+    Raises PRFetchError if the file list cannot be retrieved. A file whose content
+    cannot be downloaded is still returned (empty content) so the review can say
+    it was not scanned instead of silently dropping it.
+    """
     import httpx
 
     token   = os.getenv("GITHUB_TOKEN", "")
-    headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
-    repo_full  = repo.get("full_name", "")
-    pr_number  = pr.get("number", 0)
-    files_url  = f"https://api.github.com/repos/{repo_full}/pulls/{pr_number}/files"
+    repo_full = repo.get("full_name", "")
+    pr_number = int(pr.get("number", 0) or 0)
+    files_url = f"https://api.github.com/repos/{repo_full}/pulls/{pr_number}/files"
 
     files: list[dict] = []
     try:
-        async with httpx.AsyncClient() as client:
-            resp       = await client.get(files_url, headers=headers, timeout=15)
-            resp.raise_for_status()
-            pr_files   = resp.json()
+        async with httpx.AsyncClient(follow_redirects=False) as client:
+            page = 1
+            listed: list[dict] = []
+            while len(listed) < MAX_PR_FILES:
+                resp = await client.get(files_url, headers=headers, timeout=15,
+                                        params={"per_page": 100, "page": page})
+                resp.raise_for_status()
+                batch = resp.json()
+                if not isinstance(batch, list) or not batch:
+                    break
+                listed.extend(batch)
+                if len(batch) < 100:
+                    break
+                page += 1
+            listed = listed[:MAX_PR_FILES]
 
-            for f in pr_files:
-                raw_url = f.get("raw_url", "")
+            for f in listed:
+                if f.get("status") == "removed":
+                    continue
+                raw_url = str(f.get("raw_url", ""))
                 content = ""
-                if raw_url:
-                    cr = await client.get(raw_url, headers=headers, timeout=15)
-                    if cr.status_code == 200:
-                        content = cr.text
+                if raw_url.startswith(_GITHUB_FILE_HOSTS):     # never send the token elsewhere
+                    try:
+                        cr = await client.get(raw_url, headers=headers, timeout=15, follow_redirects=True)
+                        if cr.status_code == 200 and len(cr.text) <= MAX_FILE_CHARS:
+                            content = cr.text
+                        elif cr.status_code == 200:
+                            logger.warning("Skipping oversized file %s", f.get("filename"))
+                    except httpx.HTTPError as exc:
+                        logger.warning("Could not download %s: %s", f.get("filename"), exc)
 
                 files.append({
                     "filename":  f.get("filename", ""),
-                    "language":  "python",
+                    "language":  "unknown",          # detected from the file extension
                     "content":   content,
-                    "patch":     f.get("patch", ""),
+                    "patch":     f.get("patch", "") or "",
                     "additions": f.get("additions", 0),
                     "deletions": f.get("deletions", 0),
                 })
-    except Exception as exc:
-        logger.error("Failed to fetch PR files: %s", exc)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise PRFetchError(f"Failed to list PR files: {type(exc).__name__}") from exc
 
     return files
 
 
-@app.post("/review", response_model=ReviewResponse, tags=["Review"])
+@app.post("/review", response_model=ReviewResponse, tags=["Review"], dependencies=[Depends(require_api_key)])
 async def manual_review(body: ReviewRequest, background_tasks: BackgroundTasks):
     """
     Manual review trigger — useful for testing without a GitHub webhook.
     Accepts file content directly in the request body.
+
+    ``pr_url`` (optional): the review is posted as a comment on that PR only when
+    the API is protected by CODEGUARDIAN_API_KEY (i.e. the caller is authenticated)
+    and, if set, the repository is in GITHUB_ALLOWED_REPOS.
     """
-    review_id = str(uuid.uuid4())
-    files     = [f.model_dump() for f in body.files]
-    _jobs[review_id] = {"status": "queued", "pr_url": body.pr_url}
+    post_comment = bool(body.pr_url) and bool(_api_key())
+    review_id = _create_job(body.pr_url)
+    files = [f.model_dump() for f in body.files]
 
-    background_tasks.add_task(_run_review_async, review_id, files, body.pr_url)
+    if body.pr_url and not post_comment:
+        _add_event(review_id, "api",
+                   "pr_url ignored: set CODEGUARDIAN_API_KEY to allow posting GitHub comments from /review")
+
+    background_tasks.add_task(_run_review_async, review_id, files, body.pr_url, post_comment)
     logger.info("Manual review queued: %s", review_id)
-
     return ReviewResponse(review_id=review_id, status="queued")
 
 
-@app.get("/status/{review_id}", tags=["Review"])
+@app.get("/status/{review_id}", tags=["Review"], dependencies=[Depends(require_api_key)])
 async def get_status(review_id: str):
-    """Returns the current status, event log, and full state for a review job."""
-    job = _jobs.get(review_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Review not found")
-
-    state  = job.get("state") or {}
-    events = state.get("events", []) if state else []
-
+    """Current status and the live event log. `state` is filled in once the review has finished."""
+    job   = _get_job(review_id)
+    state = job.get("state") or {}
     return {
         "review_id": review_id,
         "status":    job["status"],
-        "events":    events,
-        "error":     job.get("error") or (state.get("error") if state else None),
+        "events":    job["events"],
+        "error":     job.get("error") or state.get("error"),
+        "warnings":  state.get("warnings", []),
         "state":     state,
     }
 
 
-@app.get("/stream/{review_id}", tags=["Review"])
+@app.get("/stream/{review_id}", tags=["Review"], dependencies=[Depends(require_api_key)])
 async def stream_events(review_id: str):
     """
-    Server-Sent Events stream — pushes agent progress events in real time.
-    Connect from the frontend with EventSource('/stream/{review_id}').
+    Server-Sent Events stream of agent progress. Events are published as each pipeline
+    stage finishes. (Browsers' EventSource cannot send the X-API-Key header, so the web UI
+    polls /status instead; this endpoint is for curl and other clients.)
     """
+    _get_job(review_id)                                  # 404 early
+
     async def event_generator() -> AsyncGenerator[str, None]:
         last_sent = 0
         while True:
-            job = _jobs.get(review_id)
-            if not job:
-                yield "data: {\"error\": \"not found\"}\n\n"
+            try:
+                job = _get_job(review_id)
+            except HTTPException:
+                yield 'data: {"error": "not found"}\n\n'
                 break
 
-            state  = job.get("state", {})
-            events = state.get("events", [])
-
-            # Push any new events
-            for event in events[last_sent:]:
-                data = json.dumps(event)
-                yield f"data: {data}\n\n"
+            for event in job["events"][last_sent:]:
+                yield f"data: {json.dumps(event)}\n\n"
                 last_sent += 1
 
-            if job["status"] in ("complete", "failed"):
-                yield f"data: {{\"done\": true, \"status\": \"{job['status']}\"}}\n\n"
+            if job["status"] in _FINISHED:
+                yield f"data: {json.dumps({'done': True, 'status': job['status']})}\n\n"
                 break
-
             await asyncio.sleep(0.5)
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control":               "no-cache",
-            "X-Accel-Buffering":           "no",
-            "Access-Control-Allow-Origin": "*",
-        },
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
-@app.get("/results/{review_id}", tags=["Review"])
-async def get_results(review_id: str):
-    """Returns the full review results as JSON once the review is complete."""
-    job = _jobs.get(review_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Review not found")
-    if job["status"] != "complete":
-        raise HTTPException(status_code=202, detail=f"Review status: {job['status']}")
-
-    state  = job.get("state") or {}
-    report = state.get("report") if state else None
+def _finished_report(job: dict[str, Any]) -> dict:
+    """Returns the report of a finished job or raises the right HTTP error."""
+    status = job["status"]
+    if status == "failed":
+        raise HTTPException(status_code=409, detail=f"Review failed: {job.get('error') or 'unknown error'}")
+    if status != "complete":
+        raise HTTPException(status_code=202, detail=f"Review status: {status}")
+    report = (job.get("state") or {}).get("report")
     if not report:
         raise HTTPException(status_code=500, detail="Report is empty — check server logs for pipeline errors")
     return report
 
 
-@app.get("/results/{review_id}/pdf", tags=["Review"])
+@app.get("/results/{review_id}", tags=["Review"], dependencies=[Depends(require_api_key)])
+async def get_results(review_id: str):
+    """Returns the full review report once the review has finished."""
+    return _finished_report(_get_job(review_id))
+
+
+@app.get("/results/{review_id}/pdf", tags=["Review"], dependencies=[Depends(require_api_key)])
 async def download_pdf(review_id: str):
     """Downloads the PDF report for a completed review."""
-    job = _jobs.get(review_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Review not found")
-    if job["status"] != "complete":
-        raise HTTPException(status_code=202, detail="Review not complete yet")
-
-    report   = job.get("state", {}).get("report", {})
+    report   = _finished_report(_get_job(review_id))
     pdf_path = report.get("pdf_path")
 
-    if not pdf_path or not Path(pdf_path).exists():
-        raise HTTPException(status_code=404, detail="PDF not found — reportlab may not be installed")
+    reports_dir = Path(os.getenv("REPORT_OUTPUT_DIR", "data/reports")).resolve()
+    if not pdf_path:
+        raise HTTPException(status_code=404, detail="No PDF was generated for this review")
+    resolved = Path(pdf_path).resolve()
+    if reports_dir not in resolved.parents or not resolved.exists():
+        raise HTTPException(status_code=404, detail="PDF not found (it may have been cleaned up, or could not be generated)")
 
     return FileResponse(
-        path         = pdf_path,
-        media_type   = "application/pdf",
-        filename     = f"codeguardian_{review_id[:8]}.pdf",
+        path       = str(resolved),
+        media_type = "application/pdf",
+        filename   = f"codeguardian_{review_id[:8]}.pdf",
     )
