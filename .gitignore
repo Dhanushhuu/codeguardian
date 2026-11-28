@@ -40,6 +40,7 @@ data/reports/
 data/models/
 
 # Test artifacts
+.pytest_cache/
 debug_state.json
 review_result.json
 
@@ -56,3 +57,7 @@ ngrok
 *.tmp
 *.temp
 tmp/
+
+# Local env variants
+.env.*
+!.env.example

@@ -1,526 +1,10 @@
 import { useState, useEffect, useRef } from "react";
+import "./App.css";
 
-const API_BASE = "http://localhost:8000";
-
-// ─── Design tokens ────────────────────────────────────────────────────────────
-const css = `
-  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=DM+Sans:wght@300;400;500;600&display=swap');
-
-  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-
-  :root {
-    --bg:        #0a0a0f;
-    --surface:   #111118;
-    --surface2:  #1a1a24;
-    --border:    #ffffff0f;
-    --border2:   #ffffff1a;
-    --text:      #e8e8f0;
-    --muted:     #6b6b80;
-    --accent:    #7c6aff;
-    --accent2:   #4dffc3;
-    --red:       #ff4d6a;
-    --orange:    #ff8c42;
-    --yellow:    #ffd166;
-    --blue:      #4da6ff;
-    --mono:      'JetBrains Mono', monospace;
-    --sans:      'DM Sans', sans-serif;
-    --radius:    10px;
-    --radius-lg: 16px;
-  }
-
-  body {
-    background: var(--bg);
-    color: var(--text);
-    font-family: var(--sans);
-    font-size: 14px;
-    line-height: 1.6;
-    min-height: 100vh;
-  }
-
-  /* Subtle grid background */
-  body::before {
-    content: '';
-    position: fixed;
-    inset: 0;
-    background-image:
-      linear-gradient(var(--border) 1px, transparent 1px),
-      linear-gradient(90deg, var(--border) 1px, transparent 1px);
-    background-size: 40px 40px;
-    pointer-events: none;
-    z-index: 0;
-  }
-
-  #root { position: relative; z-index: 1; }
-
-  .app {
-    max-width: 1100px;
-    margin: 0 auto;
-    padding: 40px 24px 80px;
-  }
-
-  /* Header */
-  .header {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    margin-bottom: 48px;
-    border-bottom: 1px solid var(--border2);
-    padding-bottom: 24px;
-  }
-
-  .logo {
-    width: 40px; height: 40px;
-    background: linear-gradient(135deg, var(--accent), var(--accent2));
-    border-radius: 10px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 20px; flex-shrink: 0;
-  }
-
-  .header-text h1 {
-    font-family: var(--mono);
-    font-size: 20px; font-weight: 700;
-    letter-spacing: -0.5px;
-    color: var(--text);
-  }
-
-  .header-text p {
-    font-size: 12px;
-    color: var(--muted);
-    font-family: var(--mono);
-  }
-
-  .badge-version {
-    margin-left: auto;
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--accent2);
-    background: #4dffc310;
-    border: 1px solid #4dffc325;
-    border-radius: 20px;
-    padding: 3px 10px;
-  }
-
-  /* Panel */
-  .panel {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 24px;
-    margin-bottom: 20px;
-  }
-
-  .panel-title {
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 1.5px;
-    text-transform: uppercase;
-    color: var(--muted);
-    margin-bottom: 16px;
-  }
-
-  /* Code input */
-  .code-editor {
-    width: 100%;
-    min-height: 220px;
-    background: var(--surface2);
-    border: 1px solid var(--border2);
-    border-radius: var(--radius);
-    padding: 16px;
-    font-family: var(--mono);
-    font-size: 13px;
-    color: var(--text);
-    resize: vertical;
-    outline: none;
-    transition: border-color 0.2s;
-    line-height: 1.7;
-  }
-  .code-editor:focus { border-color: var(--accent); }
-
-  .input-row {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    gap: 12px;
-    margin-bottom: 12px;
-    align-items: center;
-  }
-
-  .filename-input {
-    background: var(--surface2);
-    border: 1px solid var(--border2);
-    border-radius: var(--radius);
-    padding: 8px 14px;
-    font-family: var(--mono);
-    font-size: 13px;
-    color: var(--text);
-    outline: none;
-    width: 100%;
-    transition: border-color 0.2s;
-  }
-  .filename-input:focus { border-color: var(--accent); }
-
-  .lang-select {
-    background: var(--surface2);
-    border: 1px solid var(--border2);
-    border-radius: var(--radius);
-    padding: 8px 14px;
-    font-family: var(--mono);
-    font-size: 13px;
-    color: var(--text);
-    outline: none;
-    cursor: pointer;
-  }
-
-  /* Buttons */
-  .btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 20px;
-    border-radius: var(--radius);
-    font-family: var(--sans);
-    font-size: 14px;
-    font-weight: 500;
-    cursor: pointer;
-    border: none;
-    transition: all 0.15s;
-    white-space: nowrap;
-  }
-
-  .btn-primary {
-    background: var(--accent);
-    color: #fff;
-  }
-  .btn-primary:hover:not(:disabled) { background: #6a59ee; transform: translateY(-1px); }
-  .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; }
-
-  .btn-ghost {
-    background: transparent;
-    color: var(--muted);
-    border: 1px solid var(--border2);
-  }
-  .btn-ghost:hover { color: var(--text); border-color: var(--border2); background: var(--surface2); }
-
-  .btn-row { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
-
-  /* Status bar */
-  .status-bar {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 12px 16px;
-    background: var(--surface2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--muted);
-    margin-bottom: 20px;
-  }
-
-  .status-dot {
-    width: 7px; height: 7px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-  .dot-idle    { background: var(--muted); }
-  .dot-running { background: var(--accent2); animation: pulse 1.2s ease-in-out infinite; }
-  .dot-done    { background: var(--accent2); }
-  .dot-error   { background: var(--red); }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; transform: scale(1); }
-    50%       { opacity: 0.5; transform: scale(0.7); }
-  }
-
-  /* Event log */
-  .event-log {
-    max-height: 180px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .event-item {
-    display: flex;
-    gap: 12px;
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--muted);
-    align-items: flex-start;
-  }
-
-  .event-agent {
-    color: var(--accent);
-    min-width: 90px;
-    flex-shrink: 0;
-  }
-
-  /* Verdict banner */
-  .verdict-banner {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    padding: 20px 24px;
-    border-radius: var(--radius-lg);
-    border: 1px solid;
-    margin-bottom: 20px;
-  }
-  .verdict-approve  { border-color: #4dffc340; background: #4dffc308; }
-  .verdict-comment  { border-color: #ffd16640; background: #ffd16608; }
-  .verdict-changes  { border-color: #ff4d6a40; background: #ff4d6a08; }
-
-  .verdict-icon { font-size: 28px; flex-shrink: 0; }
-
-  .verdict-label {
-    font-family: var(--mono);
-    font-size: 11px;
-    letter-spacing: 1.5px;
-    text-transform: uppercase;
-    color: var(--muted);
-    margin-bottom: 2px;
-  }
-
-  .verdict-title {
-    font-size: 18px;
-    font-weight: 600;
-    color: var(--text);
-  }
-
-  .verdict-summary {
-    font-size: 13px;
-    color: var(--muted);
-    margin-top: 4px;
-  }
-
-  /* Severity grid */
-  .sev-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 12px;
-    margin-bottom: 20px;
-  }
-
-  .sev-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 16px;
-    text-align: center;
-  }
-
-  .sev-count {
-    font-family: var(--mono);
-    font-size: 28px;
-    font-weight: 700;
-    line-height: 1;
-    margin-bottom: 6px;
-  }
-
-  .sev-label {
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 1px;
-    color: var(--muted);
-    font-family: var(--mono);
-  }
-
-  .c-critical { color: var(--red); }
-  .c-high     { color: var(--orange); }
-  .c-medium   { color: var(--yellow); }
-  .c-low      { color: var(--blue); }
-
-  /* Issues list */
-  .issue-item {
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 14px 16px;
-    margin-bottom: 10px;
-    transition: border-color 0.15s;
-    cursor: default;
-  }
-  .issue-item:hover { border-color: var(--border2); }
-
-  .issue-header {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin-bottom: 6px;
-    flex-wrap: wrap;
-  }
-
-  .issue-severity {
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 1px;
-    padding: 2px 8px;
-    border-radius: 4px;
-    text-transform: uppercase;
-  }
-  .sev-critical { background: #ff4d6a20; color: var(--red);    border: 1px solid #ff4d6a30; }
-  .sev-high     { background: #ff8c4220; color: var(--orange); border: 1px solid #ff8c4230; }
-  .sev-medium   { background: #ffd16620; color: var(--yellow); border: 1px solid #ffd16630; }
-  .sev-low      { background: #4da6ff20; color: var(--blue);   border: 1px solid #4da6ff30; }
-
-  .issue-source {
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--muted);
-    background: var(--surface2);
-    padding: 2px 8px;
-    border-radius: 4px;
-  }
-
-  .issue-category {
-    font-weight: 500;
-    font-size: 14px;
-    color: var(--text);
-  }
-
-  .issue-file {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
-    margin-left: auto;
-  }
-
-  .issue-desc {
-    font-size: 13px;
-    color: var(--muted);
-    line-height: 1.5;
-  }
-
-  .fp-badge {
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--muted);
-    background: var(--surface2);
-    padding: 2px 8px;
-    border-radius: 4px;
-    text-decoration: line-through;
-    opacity: 0.5;
-  }
-
-  /* Code block */
-  .code-block {
-    background: var(--surface2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 12px;
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--text);
-    overflow-x: auto;
-    white-space: pre;
-    margin-top: 8px;
-    line-height: 1.6;
-  }
-
-  /* Fix / test card */
-  .fix-card {
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 16px;
-    margin-bottom: 12px;
-  }
-
-  .fix-title {
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--text);
-    margin-bottom: 4px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .fix-validated {
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--accent2);
-    background: #4dffc310;
-    border: 1px solid #4dffc320;
-    padding: 2px 7px;
-    border-radius: 4px;
-  }
-
-  .fix-warn {
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--yellow);
-    background: #ffd16610;
-    border: 1px solid #ffd16620;
-    padding: 2px 7px;
-    border-radius: 4px;
-  }
-
-  .diff-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
-  .diff-label {
-    font-family: var(--mono);
-    font-size: 10px;
-    letter-spacing: 1px;
-    text-transform: uppercase;
-    margin-bottom: 4px;
-  }
-  .diff-before { color: var(--red); }
-  .diff-after  { color: var(--accent2); }
-
-  /* Tabs */
-  .tabs {
-    display: flex;
-    gap: 4px;
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 20px;
-  }
-  .tab {
-    padding: 10px 18px;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--muted);
-    cursor: pointer;
-    border-bottom: 2px solid transparent;
-    transition: all 0.15s;
-    border-radius: 0;
-    background: none;
-    border-top: none;
-    border-left: none;
-    border-right: none;
-    font-family: var(--sans);
-  }
-  .tab:hover  { color: var(--text); }
-  .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
-
-  .tab-count {
-    font-family: var(--mono);
-    font-size: 10px;
-    background: var(--surface2);
-    padding: 1px 6px;
-    border-radius: 8px;
-    margin-left: 5px;
-  }
-
-  /* Empty state */
-  .empty {
-    text-align: center;
-    padding: 40px;
-    color: var(--muted);
-    font-family: var(--mono);
-    font-size: 13px;
-  }
-
-  /* Scrollbar */
-  ::-webkit-scrollbar { width: 6px; height: 6px; }
-  ::-webkit-scrollbar-track { background: var(--surface); }
-  ::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
-
-  @media (max-width: 640px) {
-    .sev-grid    { grid-template-columns: repeat(2, 1fr); }
-    .diff-row    { grid-template-columns: 1fr; }
-    .input-row   { grid-template-columns: 1fr; }
-  }
-`;
+// Same-origin by default: the Vite dev server proxies /review, /status, /results and /stream
+// to the API (and injects CODEGUARDIAN_API_KEY server-side, so no secret reaches the browser).
+// Set VITE_API_BASE only if the UI is hosted separately from the API.
+const API_BASE = import.meta.env.VITE_API_BASE ?? "";
 
 // ─── Severity helpers ─────────────────────────────────────────────────────────
 
@@ -532,6 +16,7 @@ const VERDICT_CONFIG = {
   approve:         { icon: "✅", label: "Approved",         cls: "verdict-approve" },
   comment:         { icon: "⚠️", label: "Needs Attention",  cls: "verdict-comment" },
   request_changes: { icon: "🚫", label: "Changes Required", cls: "verdict-changes" },
+  incomplete:      { icon: "❓", label: "Incomplete",       cls: "verdict-incomplete" },
 };
 
 // ─── Sample vulnerable code for quick testing ─────────────────────────────────
@@ -576,7 +61,13 @@ function IssueItem({ issue }) {
     <div
       className="issue-item"
       style={{ opacity: isFP ? 0.5 : 1 }}
+      role="button"
+      tabIndex={0}
+      aria-expanded={open}
       onClick={() => setOpen(o => !o)}
+      onKeyDown={e => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(o => !o); }
+      }}
     >
       <div className="issue-header">
         <span className={`issue-severity ${SEV_CLASS[issue.severity] || ""}`}>
@@ -605,8 +96,11 @@ function FixCard({ fix }) {
     <div className="fix-card">
       <div className="fix-title">
         <span>{fix.filename}</span>
-        <span className={fix.validated ? "fix-validated" : "fix-warn"}>
-          {fix.validated ? "✓ syntax valid" : "⚠ needs review"}
+        <span
+          className={fix.validated ? "fix-validated" : "fix-warn"}
+          title={fix.validation_note || "Parses and the quoted original was found in the file. Not proof the fix is correct."}
+        >
+          {fix.validated ? "✓ checked" : "⚠ needs careful review"}
         </span>
       </div>
       <div style={{ fontSize: 13, color: "var(--muted)", marginBottom: 8 }}>{fix.description}</div>
@@ -620,6 +114,9 @@ function FixCard({ fix }) {
           <div className="code-block" style={{ borderColor: "#4dffc320" }}>{fix.fixed}</div>
         </div>
       </div>
+      {fix.validation_note && (
+        <div style={{ marginTop: 10, fontSize: 12, color: "var(--yellow)" }}>Check: {fix.validation_note}</div>
+      )}
       {fix.explanation && (
         <div style={{ marginTop: 10, fontSize: 12, color: "var(--muted)" }}>{fix.explanation}</div>
       )}
@@ -656,7 +153,8 @@ export default function App() {
   const [report, setReport]         = useState(null);
   const [activeTab, setActiveTab]   = useState("security");
   const [statusMsg, setStatusMsg]   = useState("Ready to review");
-  const esRef                       = useRef(null);
+  const pollRef                     = useRef(null);   // pending poll timer
+  const activeRef                   = useRef(null);   // id of the review being followed
   const logRef                      = useRef(null);
 
   // Auto-scroll event log
@@ -664,8 +162,65 @@ export default function App() {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [events]);
 
-  // Cleanup SSE on unmount
-  useEffect(() => () => esRef.current?.close(), []);
+  // Stop polling on unmount
+  useEffect(() => () => stopPolling(), []);
+
+  function stopPolling() {
+    activeRef.current = null;
+    if (pollRef.current) { clearTimeout(pollRef.current); pollRef.current = null; }
+  }
+
+  async function errorText(res) {
+    try {
+      const body = await res.json();
+      const detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      return `HTTP ${res.status}: ${(detail || "").slice(0, 200)}`;
+    } catch {
+      return `HTTP ${res.status}`;
+    }
+  }
+
+  async function loadResults(id) {
+    const rr = await fetch(`${API_BASE}/results/${id}`);
+    if (!rr.ok) throw new Error(await errorText(rr));
+    const data = await rr.json();
+    setReport(data);
+    setStatus("complete");
+    setStatusMsg(`Complete — ${(data.verdict || "done").replace("_", " ")}`);
+  }
+
+  // Progress events are published by the server as each pipeline stage finishes.
+  async function pollStatus(id, seen = 0, failures = 0) {
+    if (activeRef.current !== id) return;
+    try {
+      const res = await fetch(`${API_BASE}/status/${id}`);
+      if (!res.ok) throw new Error(await errorText(res));
+      const data = await res.json();
+      if (activeRef.current !== id) return;
+
+      const fresh = (data.events || []).slice(seen);
+      if (fresh.length) {
+        setEvents(ev => [...ev, ...fresh]);
+        const last = fresh[fresh.length - 1];
+        setStatusMsg(`${last.agent}: ${last.message}`);
+      }
+      if (data.status === "complete") { await loadResults(id); return; }
+      if (data.status === "failed") {
+        setStatus("failed");
+        setStatusMsg(`Review failed: ${data.error || "see server logs"}`);
+        return;
+      }
+      pollRef.current = setTimeout(() => pollStatus(id, seen + fresh.length), 1000);
+    } catch (err) {
+      if (activeRef.current !== id) return;
+      if (failures >= 3) {
+        setStatus("failed");
+        setStatusMsg(`Connection problem — is the server running? (${err.message})`);
+        return;
+      }
+      pollRef.current = setTimeout(() => pollStatus(id, seen, failures + 1), 2000);
+    }
+  }
 
   async function startReview() {
     if (!code.trim()) return;
@@ -684,45 +239,14 @@ export default function App() {
         }),
       });
 
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await errorText(res));
       const { review_id } = await res.json();
       setReviewId(review_id);
       setStatusMsg(`Running — ${review_id.slice(0, 8)}`);
 
-      // Start SSE stream
-      const es = new EventSource(`${API_BASE}/stream/${review_id}`);
-      esRef.current = es;
-
-      es.onmessage = async (e) => {
-        const data = JSON.parse(e.data);
-
-        if (data.done) {
-          es.close();
-          if (data.status === "complete") {
-            // Fetch full results
-            const rr = await fetch(`${API_BASE}/results/${review_id}`);
-            const report = await rr.json();
-            setReport(report);
-            setStatus("complete");
-            setStatusMsg(`Complete — ${report.verdict?.replace("_", " ") || "done"}`);
-          } else {
-            setStatus("failed");
-            setStatusMsg("Review failed — check server logs");
-          }
-          return;
-        }
-
-        if (data.agent) {
-          setEvents(ev => [...ev, data]);
-          setStatusMsg(`${data.agent}: ${data.message}`);
-        }
-      };
-
-      es.onerror = () => {
-        es.close();
-        setStatus("failed");
-        setStatusMsg("Connection lost — is the server running?");
-      };
+      stopPolling();
+      activeRef.current = review_id;
+      pollStatus(review_id);
 
     } catch (err) {
       setStatus("failed");
@@ -742,7 +266,7 @@ export default function App() {
     setEvents([]);
     setReviewId(null);
     setStatusMsg("Ready to review");
-    esRef.current?.close();
+    stopPolling();
   }
 
   const securityIssues = report?.security_issues || [];
@@ -758,7 +282,6 @@ export default function App() {
 
   return (
     <>
-      <style>{css}</style>
       <div className="app">
 
         {/* Header */}
@@ -768,7 +291,7 @@ export default function App() {
             <h1>CodeGuardian</h1>
             <p>autonomous code security &amp; quality review</p>
           </div>
-          <span className="badge-version">v1.0.0</span>
+          <span className="badge-version">v1.1.0</span>
         </div>
 
         {/* Input Panel */}
@@ -779,9 +302,10 @@ export default function App() {
               className="filename-input"
               value={filename}
               onChange={e => setFilename(e.target.value)}
+              aria-label="File name"
               placeholder="filename e.g. app.py"
             />
-            <select className="lang-select" value={language} onChange={e => setLanguage(e.target.value)}>
+            <select className="lang-select" aria-label="Language (used only when the file name has no known extension)" value={language} onChange={e => setLanguage(e.target.value)}>
               <option value="python">Python</option>
               <option value="javascript">JavaScript</option>
               <option value="typescript">TypeScript</option>
@@ -793,6 +317,7 @@ export default function App() {
             className="code-editor"
             value={code}
             onChange={e => setCode(e.target.value)}
+            aria-label="Code to review"
             placeholder="Paste your code here…"
             spellCheck={false}
           />
@@ -812,7 +337,7 @@ export default function App() {
         </div>
 
         {/* Status bar */}
-        <div className="status-bar">
+        <div className="status-bar" role="status" aria-live="polite">
           <div className={`status-dot ${dotClass}`} />
           <span>{statusMsg}</span>
           {reviewId && (
@@ -826,7 +351,7 @@ export default function App() {
         {events.length > 0 && (
           <div className="panel" style={{ padding: "16px 20px" }}>
             <div className="panel-title">Agent log</div>
-            <div className="event-log" ref={logRef}>
+            <div className="event-log" ref={logRef} role="log" aria-label="Agent log">
               {events.map((ev, i) => (
                 <div className="event-item" key={i}>
                   <span className="event-agent">[{ev.agent}]</span>
@@ -850,6 +375,24 @@ export default function App() {
               </div>
             </div>
 
+            {/* Coverage notes: what the reader must know to trust (or distrust) this result */}
+            {(report.warnings || []).length > 0 && (
+              <div className="notes-panel">
+                <h2>Review coverage notes</h2>
+                <ul>
+                  {report.warnings.map((w, i) => <li key={i}>{w}</li>)}
+                </ul>
+              </div>
+            )}
+
+            {report.pdf_path && reviewId && (
+              <div className="report-actions">
+                <a className="btn btn-ghost btn-link" href={`${API_BASE}/results/${reviewId}/pdf`} download>
+                  ⬇ PDF report
+                </a>
+              </div>
+            )}
+
             {/* Severity breakdown */}
             <div className="sev-grid">
               {[
@@ -866,7 +409,7 @@ export default function App() {
             </div>
 
             {/* Tabs */}
-            <div className="tabs">
+            <div className="tabs" role="tablist">
               {[
                 { key: "security", label: "Security",   count: realIssues.length  },
                 { key: "quality",  label: "Quality",    count: qualityIssues.length },
@@ -876,6 +419,8 @@ export default function App() {
               ].map(t => (
                 <button
                   key={t.key}
+                  role="tab"
+                  aria-selected={activeTab === t.key}
                   className={`tab ${activeTab === t.key ? "active" : ""}`}
                   onClick={() => setActiveTab(t.key)}
                 >
@@ -889,7 +434,9 @@ export default function App() {
             {activeTab === "security" && (
               realIssues.length
                 ? realIssues.map(i => <IssueItem key={i.id} issue={i} />)
-                : <div className="empty">✅ No security issues found</div>
+                : report.verdict === "incomplete"
+                  ? <div className="notice">No issues were reported, but this review was incomplete — see the coverage notes above. This is not a clean result.</div>
+                  : <div className="empty">✅ No security issues found</div>
             )}
 
             {activeTab === "quality" && (

@@ -1,0 +1,8 @@
+# Optional: needed only for the experimental CodeBERT layer (USE_FINETUNED_MODEL=true),
+# fine-tuning (finetuning/train_codebert_fixed.py) and the evaluation scripts.
+-r requirements.txt
+transformers>=4.46.0
+torch>=2.4.0
+datasets>=3.1.0
+scikit-learn>=1.5.0
+accelerate>=1.0.0
