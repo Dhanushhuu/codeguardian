@@ -18,7 +18,6 @@ class FakeLLM:
             return SimpleNamespace(content=self.raw)
 
         if "reviewing static analysis findings" in prompt:            # security triage
-            n = prompt.count("\n[") 
             reviewed = [
                 {"index": i, "false_positive": self.mark_all_fp, "fp_reason": "looks safe",
                  "exploitation_context": "An attacker could abuse this."}
