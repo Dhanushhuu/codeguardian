@@ -96,3 +96,15 @@ def test_post_comment_false_strips_pr_url(monkeypatch):
     assert posted == []
     run_review([{"filename": "a.py", "content": "x = 1\n"}], pr_url="https://github.com/a/b/pull/1", post_comment=True)
     assert posted == ["https://github.com/a/b/pull/1"]
+
+
+def test_experimental_layer_can_never_drive_the_verdict(monkeypatch):
+    """Even with the heuristic layer enabled, clean-by-scanners code must not become request_changes."""
+    monkeypatch.setenv("ENABLE_HEURISTIC_SCANNER", "true")
+    # `eval(` inside a string literal trips the regex heuristic but not Bandit/Semgrep (it is only text).
+    code = 'def f():\n    note = "call eval( carefully"\n    return note\n'
+    state = run_review([{"filename": "a.py", "content": code}])
+    rep = state["report"]
+    heur = [i for i in rep["security_issues"] if i["source"] == "heuristic"]
+    assert heur, "heuristic finding expected to be present (informational)"
+    assert rep["verdict"] in ("approve", "incomplete") and rep["verdict"] != "request_changes"

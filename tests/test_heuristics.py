@@ -19,6 +19,7 @@ def test_real_eval_is_flagged_with_correct_line():
     src = "def g(x):\n    y = 1\n    return eval(x)\n"
     found = cb.heuristic_findings("a.py", FUNC(src, start=10))
     assert [(i["line"], i["category"], i["source"]) for i in found] == [(12, "Arbitrary Code Execution", "heuristic")]
+    assert found[0]["severity"].value == "low"          # experimental layer is informational only
     assert found[0]["code_snippet"] == "return eval(x)"
 
 

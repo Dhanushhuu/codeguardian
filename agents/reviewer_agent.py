@@ -5,7 +5,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
-from xml.sax.saxutils import escape as _xml_escape
+from xml.sax.saxutils import escape as _xml_escape  # nosec B406 - escapes output text; nothing is parsed
 
 from graph.state import Severity, SeverityBreakdown, Verdict
 

@@ -3,6 +3,9 @@ Experimental ML / heuristic function-level vulnerability signals.
 
 Two *separate* layers live here, and they are never confused with each other:
 
+Findings from both layers are capped at LOW severity: they are informational and can
+never change the review verdict (the CodeBERT model flags nearly every Python function).
+
 1. CodeBERT (``source="codebert"``) — runs ONLY when ``USE_FINETUNED_MODEL=true``
    and the fine-tuned model actually loads. If it was requested but cannot be
    loaded, that is reported through ``errors`` (no silent downgrade).
@@ -113,11 +116,11 @@ def heuristic_findings(filename: str, functions: list[dict[str, Any]]) -> list[d
             issues.append(SecurityIssue(
                 filename=filename,
                 line=start + offset,
-                severity=Severity.HIGH if confidence >= 0.8 else Severity.MEDIUM,
+                severity=Severity.LOW,          # experimental → informational, never verdict-driving
                 category=category,
                 description=(
-                    f"Pattern heuristic (regex, not a trained model) matched `{category}` "
-                    f"in `{name}` (confidence {confidence:.0%})."
+                    f"[informational] Pattern heuristic (regex, not a trained model) matched "
+                    f"`{category}` in `{name}` (confidence {confidence:.0%})."
                 ),
                 source="heuristic",
                 code_snippet=lines[offset].strip()[:300] if offset < len(lines) else None,
@@ -144,8 +147,8 @@ def _load_model():
         try:
             from transformers import AutoModelForSequenceClassification, AutoTokenizer
             logger.info("Loading fine-tuned CodeBERT from %s", model_path)
-            _tokenizer = AutoTokenizer.from_pretrained(model_path)
-            _model = AutoModelForSequenceClassification.from_pretrained(model_path)
+            _tokenizer = AutoTokenizer.from_pretrained(model_path)  # nosec B615 - local directory (checked above), no Hub download
+            _model = AutoModelForSequenceClassification.from_pretrained(model_path)  # nosec B615 - local directory
             _model.eval()
         except ImportError:
             _load_error = "Fine-tuned CodeBERT requested but `transformers`/`torch` are not installed"
@@ -205,11 +208,11 @@ def classify_functions(
             issues.append(SecurityIssue(
                 filename=filename,
                 line=start_line,
-                severity=Severity.HIGH if vuln_prob > 0.8 else Severity.MEDIUM,
+                severity=Severity.LOW,          # experimental → informational, never verdict-driving
                 category="ML-Detected Vulnerability",
                 description=(
-                    f"CodeBERT (fine-tuned on Devign C/C++ data; experimental, see EVALUATION.md) "
-                    f"flagged `{func_name}` with {vuln_prob:.0%} confidence."
+                    f"[informational] CodeBERT (fine-tuned on Devign C data; experimental, see "
+                    f"EVALUATION.md) flagged `{func_name}` with {vuln_prob:.0%} confidence."
                 ),
                 source="codebert",
                 code_snippet=source[:300],
