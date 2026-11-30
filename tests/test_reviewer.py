@@ -18,6 +18,7 @@ def test_verdict_matrix():
     assert r._compute_verdict([], 1, ["LLM triage skipped: GROQ_API_KEY is not set"]) == Verdict.APPROVE
     assert r._compute_verdict([]) == Verdict.APPROVE                       # legacy one-argument call
     assert r._compute_verdict([], 1, ["Skipped a.py: no file content was available to scan"]) == Verdict.INCOMPLETE
+    assert r._compute_verdict([], 5, ["Only the first 300 of this PR's changed files were reviewed"]) == Verdict.INCOMPLETE
 
 
 @pytest.mark.parametrize("url,expected", [

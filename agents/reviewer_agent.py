@@ -51,7 +51,7 @@ def _pdf_safe(text: Any, limit: int = 1500) -> str:
 _COVERAGE_GAP_PREFIXES = (
     "Bandit", "Semgrep", "Security scan crashed", "Fine-tuned CodeBERT", "CodeBERT inference failed",
 )
-_COVERAGE_GAP_MARKERS = ("no file content was available", "No supported files were found")
+_COVERAGE_GAP_MARKERS = ("no file content was available", "No supported files were found", "Only the first")
 
 
 def _is_coverage_gap(warning: str) -> bool:

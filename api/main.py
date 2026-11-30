@@ -42,7 +42,7 @@ def _cors_origins() -> list[str]:
 
 MAX_FILES            = int(os.getenv("MAX_FILES", "50"))
 MAX_FILE_CHARS       = int(os.getenv("MAX_FILE_CHARS", "500000"))
-MAX_PR_FILES         = int(os.getenv("MAX_PR_FILES", "100"))
+MAX_PR_FILES         = int(os.getenv("MAX_PR_FILES", "300"))
 JOB_TTL_SECONDS      = int(os.getenv("JOB_TTL_SECONDS", "3600"))
 MAX_JOBS             = int(os.getenv("MAX_JOBS", "200"))
 MAX_ACTIVE_REVIEWS   = int(os.getenv("MAX_ACTIVE_REVIEWS", "4"))
@@ -181,7 +181,8 @@ class ReviewResponse(BaseModel):
 
 # ─── Background review runner ─────────────────────────────────────────────────
 
-def _run_review_sync(review_id: str, files: list[dict], pr_url: str = "", post_comment: bool = False) -> None:
+def _run_review_sync(review_id: str, files: list[dict], pr_url: str = "", post_comment: bool = False,
+                     initial_warnings: list[str] | None = None) -> None:
     """Runs the full pipeline synchronously in a worker thread."""
     from graph.pipeline import run_review
 
@@ -192,6 +193,7 @@ def _run_review_sync(review_id: str, files: list[dict], pr_url: str = "", post_c
             pr_url=pr_url,
             on_event=lambda ev: _add_event(review_id, ev.get("agent", "pipeline"), ev.get("message", "")),
             post_comment=post_comment,
+            initial_warnings=initial_warnings,
         )
     except Exception as exc:                        # run_review catches its own; belt and braces
         logger.exception("Review %s crashed: %s", review_id, exc)
@@ -214,9 +216,10 @@ def _run_review_sync(review_id: str, files: list[dict], pr_url: str = "", post_c
     logger.info("Review %s complete", review_id)
 
 
-async def _run_review_async(review_id: str, files: list[dict], pr_url: str = "", post_comment: bool = False) -> None:
+async def _run_review_async(review_id: str, files: list[dict], pr_url: str = "", post_comment: bool = False,
+                            initial_warnings: list[str] | None = None) -> None:
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, _run_review_sync, review_id, files, pr_url, post_comment)
+    await loop.run_in_executor(None, _run_review_sync, review_id, files, pr_url, post_comment, initial_warnings)
 
 
 # ─── Webhook signature verification ──────────────────────────────────────────
@@ -297,23 +300,25 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
 
     review_id = _create_job(pr_url)            # may raise 429
     try:
-        files_raw = await _fetch_pr_files(pr, repo)
+        files_raw, fetch_notes = await _fetch_pr_files(pr, repo)
     except PRFetchError as exc:
         logger.error("Webhook: %s", exc)
         _update_job(review_id, status="failed", error=str(exc))
-        raise HTTPException(status_code=502, detail="Could not fetch the pull request's files from GitHub")
+        raise HTTPException(status_code=502, detail=f"Could not fetch the pull request's files from GitHub: {exc}")
 
-    background_tasks.add_task(_run_review_async, review_id, files_raw, pr_url, True)
+    background_tasks.add_task(_run_review_async, review_id, files_raw, pr_url, True, fetch_notes)
     logger.info("Queued review %s for PR %s (%d file(s))", review_id, pr_url, len(files_raw))
     return ReviewResponse(review_id=review_id, status="queued")
 
 
-async def _fetch_pr_files(pr: dict, repo: dict) -> list[dict]:
+async def _fetch_pr_files(pr: dict, repo: dict) -> tuple[list[dict], list[str]]:
     """
-    Fetches the PR's changed files (paginated) and their contents from GitHub.
-    Raises PRFetchError if the file list cannot be retrieved. A file whose content
-    cannot be downloaded is still returned (empty content) so the review can say
-    it was not scanned instead of silently dropping it.
+    Fetches the PR's changed files (paginated, up to MAX_PR_FILES) and their contents.
+
+    Returns ``(files, notes)``. ``notes`` are warnings for the final report, e.g. when the
+    PR has more files than MAX_PR_FILES. Raises PRFetchError if the file list cannot be
+    retrieved. A file whose content cannot be downloaded is still returned (empty
+    content) so the review can say it was not scanned instead of silently dropping it.
     """
     import httpx
 
@@ -327,11 +332,13 @@ async def _fetch_pr_files(pr: dict, repo: dict) -> list[dict]:
     files_url = f"https://api.github.com/repos/{repo_full}/pulls/{pr_number}/files"
 
     files: list[dict] = []
+    notes: list[str] = []
     try:
         async with httpx.AsyncClient(follow_redirects=False) as client:
             page = 1
             listed: list[dict] = []
-            while len(listed) < MAX_PR_FILES:
+            more_exist = False
+            while True:
                 resp = await client.get(files_url, headers=headers, timeout=15,
                                         params={"per_page": 100, "page": page})
                 resp.raise_for_status()
@@ -340,8 +347,21 @@ async def _fetch_pr_files(pr: dict, repo: dict) -> list[dict]:
                     break
                 listed.extend(batch)
                 if len(batch) < 100:
+                    break                                   # last page
+                if len(listed) >= MAX_PR_FILES:
+                    more_exist = True                       # a full page and we are at the cap: probe below
+                    probe = await client.get(files_url, headers=headers, timeout=15,
+                                             params={"per_page": 100, "page": page + 1})
+                    probe.raise_for_status()
+                    more_exist = bool(probe.json())
                     break
                 page += 1
+
+            if len(listed) > MAX_PR_FILES or more_exist:
+                notes.append(
+                    f"Only the first {MAX_PR_FILES} of this PR's changed files were reviewed "
+                    "(raise MAX_PR_FILES to review more)"
+                )
             listed = listed[:MAX_PR_FILES]
 
             for f in listed:
@@ -367,10 +387,17 @@ async def _fetch_pr_files(pr: dict, repo: dict) -> list[dict]:
                     "additions": f.get("additions", 0),
                     "deletions": f.get("deletions", 0),
                 })
+    except httpx.HTTPStatusError as exc:
+        hint = ""
+        if exc.response.headers.get("x-ratelimit-remaining") == "0":
+            hint = " (GitHub API rate limit reached; set GITHUB_TOKEN for a higher limit)"
+        elif exc.response.status_code in (401, 403, 404):
+            hint = " (check GITHUB_TOKEN permissions and that the repository/PR exists)"
+        raise PRFetchError(f"Failed to list PR files: HTTP {exc.response.status_code}{hint}") from exc
     except (httpx.HTTPError, ValueError) as exc:
         raise PRFetchError(f"Failed to list PR files: {type(exc).__name__}") from exc
 
-    return files
+    return files, notes
 
 
 @app.post("/review", response_model=ReviewResponse, tags=["Review"], dependencies=[Depends(require_api_key)])

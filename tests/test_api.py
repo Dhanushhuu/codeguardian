@@ -23,7 +23,7 @@ def calls():
 def client(monkeypatch, calls):
     m._jobs.clear()
 
-    def fake_run_review(files, pr_url="", on_event=None, post_comment=None):
+    def fake_run_review(files, pr_url="", on_event=None, post_comment=None, initial_warnings=None):
         calls.append({"files": files, "pr_url": pr_url, "post_comment": post_comment})
         for agent in ("parser", "security", "reviewer"):
             if on_event:
@@ -110,7 +110,7 @@ def test_webhook_accepts_signed_pr_and_posts_comment(client, calls, monkeypatch)
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "whsec")
 
     async def fake_fetch(pr, repo):
-        return [{"filename": "a.py", "language": "unknown", "content": "x=1", "patch": "", "additions": 1, "deletions": 0}]
+        return [{"filename": "a.py", "language": "unknown", "content": "x=1", "patch": "", "additions": 1, "deletions": 0}], []
     monkeypatch.setattr(m, "_fetch_pr_files", fake_fetch)
     r = post_hook(client, PR_PAYLOAD)
     assert r.status_code == 200 and r.json()["status"] == "queued"
@@ -227,3 +227,88 @@ def test_pdf_served_only_from_reports_dir(client, tmp_path, monkeypatch):
                             lambda *a, p=path, **k: {"report": {**GOOD_REPORT, "pdf_path": str(p)}, "error": None, "warnings": []})
         rid = client.post("/review", json=FILES).json()["review_id"]
         assert client.get(f"/results/{rid}/pdf").status_code == expected
+
+
+# ── GitHub file fetching (httpx mock transport; no network) ──────────────────
+
+import asyncio
+
+import httpx
+
+
+def _patch_httpx(monkeypatch, handler):
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+
+
+def test_fetch_pr_files_paginates_skips_removed_and_protects_token(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_fake_token_for_test")
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("authorization")))
+        if request.url.host == "api.github.com":
+            page = int(request.url.params["page"])
+            if page == 1:
+                files = [{"filename": "a.py", "status": "added", "additions": 1, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x",
+                          "raw_url": "https://raw.githubusercontent.com/o/r/sha/a.py"},
+                         {"filename": "gone.py", "status": "removed", "raw_url": "https://raw.githubusercontent.com/o/r/sha/gone.py"},
+                         {"filename": "evil.py", "status": "added", "raw_url": "https://evil.example/steal"},
+                         {"filename": "broken.py", "status": "added", "raw_url": "https://raw.githubusercontent.com/o/r/sha/broken.py"}]
+                files += [{"filename": f"f{i}.md", "status": "removed", "raw_url": ""} for i in range(96)]   # → 100 → forces page 2
+                return httpx.Response(200, json=files)
+            return httpx.Response(200, json=[{"filename": "p2.py", "status": "modified", "raw_url": "https://raw.githubusercontent.com/o/r/sha/p2.py"}])
+        if request.url.path.endswith("broken.py"):
+            return httpx.Response(500)
+        return httpx.Response(200, text=f"# content of {request.url.path}\n")
+
+    _patch_httpx(monkeypatch, handler)
+    monkeypatch.setattr(m, "MAX_PR_FILES", 300)
+    files, notes = asyncio.run(m._fetch_pr_files({"number": 7}, {"full_name": "o/r"}))
+    assert notes == []
+
+    by_name = {f["filename"]: f for f in files}
+    assert set(by_name) == {"a.py", "evil.py", "broken.py", "p2.py"}                 # removed files skipped, page 2 fetched
+    assert by_name["a.py"]["content"].startswith("# content of") and by_name["a.py"]["patch"]
+    assert by_name["evil.py"]["content"] == "" and by_name["broken.py"]["content"] == ""   # kept (empty) so the review flags them
+    assert not any("evil.example" in u for u, _ in seen)                              # never contacted
+    assert all(auth == "Bearer ghp_fake_token_for_test" for u, auth in seen)          # token only went to GitHub hosts
+    assert [u for u, _ in seen if "api.github.com" in u].__len__() == 2               # exactly two pages
+
+
+def test_fetch_pr_files_rate_limit_is_explained(monkeypatch):
+    _patch_httpx(monkeypatch, lambda req: httpx.Response(403, headers={"x-ratelimit-remaining": "0"}, json={"message": "rate limit"}))
+    with pytest.raises(m.PRFetchError) as err:
+        asyncio.run(m._fetch_pr_files({"number": 1}, {"full_name": "a/b"}))
+    assert "HTTP 403" in str(err.value) and "rate limit" in str(err.value) and "GITHUB_TOKEN" in str(err.value)
+
+
+def test_fetch_pr_files_without_token_sends_no_auth_header(monkeypatch):
+    seen = []
+    _patch_httpx(monkeypatch, lambda req: (seen.append(req.headers.get("authorization")), httpx.Response(200, json=[]))[1])
+    assert asyncio.run(m._fetch_pr_files({"number": 1}, {"full_name": "a/b"})) == ([], [])
+    assert seen == [None]
+
+
+def test_fetch_pr_files_reports_truncation_instead_of_silently_dropping(monkeypatch):
+    big = [{"filename": f"f{i}.py", "status": "added", "raw_url": ""} for i in range(5)]
+    _patch_httpx(monkeypatch, lambda req: httpx.Response(200, json=big))
+    monkeypatch.setattr(m, "MAX_PR_FILES", 3)
+    files, notes = asyncio.run(m._fetch_pr_files({"number": 1}, {"full_name": "a/b"}))
+    assert len(files) == 3 and any("Only the first 3" in n for n in notes)
+
+
+def test_webhook_passes_fetch_notes_into_the_review(client, calls, monkeypatch):
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "whsec")
+    seen = {}
+
+    def spy(files, pr_url="", on_event=None, post_comment=None, initial_warnings=None):
+        seen["warnings"] = initial_warnings
+        return {"report": GOOD_REPORT, "error": None, "warnings": []}
+    monkeypatch.setattr("graph.pipeline.run_review", spy)
+
+    async def fake_fetch(pr, repo):
+        return [{"filename": "a.py", "content": "x=1"}], ["Only the first 3 of this PR's changed files were reviewed"]
+    monkeypatch.setattr(m, "_fetch_pr_files", fake_fetch)
+    assert post_hook(client, PR_PAYLOAD).status_code == 200
+    assert seen["warnings"] == ["Only the first 3 of this PR's changed files were reviewed"]

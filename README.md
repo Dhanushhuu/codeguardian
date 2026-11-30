@@ -105,7 +105,7 @@ Bandit and Semgrep carry the findings. See [Results](#results) for what each lay
 
 ## Component status
 
-"Tested" means covered by the automated suite in `tests/` (127 tests, run in a fresh virtualenv during the v1.1 audit). The LLM-dependent parts are tested with a fake model only; **no test in this repository has called the real Groq API or the GitHub API.**
+"Tested" means covered by the automated suite in `tests/` (134 tests, run in a fresh virtualenv during the v1.1 audit). The LLM-dependent parts are tested with a fake model only, and GitHub calls with mocked HTTP responses; **no automated test calls the real Groq or GitHub APIs.** `scripts/smoke_live.py` (below) exists so you can check those two paths yourself.
 
 | Component | Status |
 |---|---|
@@ -118,6 +118,7 @@ Bandit and Semgrep carry the findings. See [Results](#results) for what each lay
 | Test Writer agent | Implemented for Python only; output must parse as Python. **Not evaluated** (a demo run before v1.1 reported 0 generated test files) |
 | Reviewer agent: verdict, PR comment, PDF report | Implemented and tested (including the `incomplete` verdict, comment size cap, @-mention defusing, PDF escaping) |
 | GitHub webhook intake | Implemented and tested with signed fake payloads; **never run against live GitHub** |
+| Fetching PR files from GitHub | Pagination, removed files, token handling and truncation are tested against mocked responses; a run against live GitHub could not be completed during the audit (rate-limited) |
 | Web UI | Builds and lints cleanly; exercised through the Vite dev proxy with `curl`; **not tested in a browser** |
 
 ---
@@ -223,13 +224,28 @@ The dev server proxies API calls, so the browser stays same-origin. If you set `
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest -q                       # 127 tests; no API keys or network access needed
+python -m pytest -q                       # 134 tests; no API keys or network access needed
 python tests/test_pipeline.py --tools-only   # legacy scripted smoke test of the individual tools
 
 cd frontend && npm run lint && npm run build
 ```
 
-The suite uses a fake LLM and a small local Semgrep rule file (`tests/fixtures/semgrep_rules.yml`), so it is deterministic and offline. It does not call Groq or GitHub. `python tests/test_pipeline.py` (without `--tools-only`) runs the full pipeline against the real Groq API if `GROQ_API_KEY` is set.
+The suite uses a fake LLM, mocked GitHub HTTP responses and a small local Semgrep rule file (`tests/fixtures/semgrep_rules.yml`), so it is deterministic and offline. It does not call Groq or GitHub. `python tests/test_pipeline.py` (without `--tools-only`) runs the full pipeline against the real Groq API if `GROQ_API_KEY` is set.
+
+### Live smoke tests (your keys, your machine)
+
+The automated suite cannot exercise the two integrations that matter most in production, so there is a script for them:
+
+```bash
+# 1. Full pipeline with the REAL Groq API: reports whether triage, fixes and tests actually worked
+python scripts/smoke_live.py groq
+
+# 2. A correctly signed webhook sent to your running API for a real PR (the API fetches it from GitHub).
+#    If GITHUB_TOKEN is set, the API WILL POST A COMMENT on that PR, so the script asks you to confirm.
+python scripts/smoke_live.py webhook --repo OWNER/REPO --pr 1 [--i-understand-this-may-comment]
+```
+
+Both print what they observed and exit non-zero on failure; neither measures accuracy. Unauthenticated GitHub API calls are limited to 60 requests per hour per IP, so set `GITHUB_TOKEN` for the webhook check.
 
 **Notes.** Semgrep's native Windows support is limited, so Linux, macOS or WSL is recommended. By default Semgrep downloads its rules from the Semgrep registry, so it needs network access; set `SEMGREP_CONFIG` to a local rules file to run offline. Code submitted for review is sent to a third-party LLM provider (Groq) when `GROQ_API_KEY` is set; do not submit proprietary code you are not allowed to share.
 
@@ -326,6 +342,7 @@ codeguardian/
 │   └── vulnerable_example.py   # Sample file with planted vulnerabilities
 ├── tests/                      # pytest suite + fixtures (fake LLM, offline Semgrep rules)
 ├── .github/workflows/ci.yml    # pytest + frontend lint/build
+├── scripts/smoke_live.py       # Live checks you run with your own keys: real Groq, real signed webhook
 ├── run_review.py               # Submit + follow a review from the command line
 ├── check_result.py             # Follow an existing review by id
 ├── requirements.txt            # Runtime
@@ -360,7 +377,7 @@ Result files written by your own training/evaluation runs (`finetuning/results/`
 | `LLM_REVIEW_CLEAN_FILES` | `true` | Also LLM-review files the scanners found nothing in |
 | `USE_FINETUNED_MODEL` / `CODEBERT_MODEL_PATH` | `false` / `data/models/...` | Experimental CodeBERT layer (informational) |
 | `ENABLE_HEURISTIC_SCANNER` | `false` | Experimental regex layer (informational) |
-| `MAX_FILES`, `MAX_FILE_CHARS`, `MAX_ACTIVE_REVIEWS`, `JOB_TTL_SECONDS`, `MAX_JOBS`, `MAX_FIXES`, `MAX_TEST_FILES` | see `.env.example` | Limits |
+| `MAX_FILES`, `MAX_FILE_CHARS`, `MAX_PR_FILES` (300), `MAX_ACTIVE_REVIEWS`, `JOB_TTL_SECONDS`, `MAX_JOBS`, `MAX_FIXES`, `MAX_TEST_FILES` | see `.env.example` | Limits |
 | `REPORT_OUTPUT_DIR`, `LOG_LEVEL` | `data/reports`, `INFO` | Misc |
 
 ---

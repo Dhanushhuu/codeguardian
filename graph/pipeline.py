@@ -132,6 +132,7 @@ def run_review(
     pr_url: str = "",
     on_event: Callable[[dict], None] | None = None,
     post_comment: bool | None = None,
+    initial_warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     Runs the full review pipeline.
@@ -144,6 +145,8 @@ def run_review(
         post_comment: Whether the reviewer may post to GitHub. Defaults to
                       "yes when pr_url is set" (legacy behaviour). The API passes
                       False for unauthenticated/manual reviews.
+        initial_warnings: Coverage notes produced before the pipeline starts (e.g. the
+                      webhook fetched only part of a very large PR); they end up in the report.
 
     Returns:
         Final ReviewState dict. On failure, ``error`` is set and ``report`` is
@@ -162,7 +165,7 @@ def run_review(
         "tests":           [],
         "report":          None,
         "error":           None,
-        "warnings":        [],
+        "warnings":        list(initial_warnings or []),
         "events":          [],
     }
 

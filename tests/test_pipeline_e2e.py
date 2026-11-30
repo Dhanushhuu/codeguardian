@@ -108,3 +108,10 @@ def test_experimental_layer_can_never_drive_the_verdict(monkeypatch):
     heur = [i for i in rep["security_issues"] if i["source"] == "heuristic"]
     assert heur, "heuristic finding expected to be present (informational)"
     assert rep["verdict"] in ("approve", "incomplete") and rep["verdict"] != "request_changes"
+
+
+def test_initial_warnings_reach_the_report_and_make_it_incomplete():
+    state = run_review([{"filename": "ok.py", "content": "x = 1\n"}],
+                       initial_warnings=["Only the first 300 of this PR's changed files were reviewed"])
+    rep = state["report"]
+    assert "Only the first 300" in " ".join(rep["warnings"]) and rep["verdict"] == "incomplete"
