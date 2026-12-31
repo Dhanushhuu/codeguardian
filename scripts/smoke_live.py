@@ -34,6 +34,10 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv(ROOT / ".env")
 
 
+# Warning prefixes that mean "a static scanner did not really scan" (same list the reviewer uses).
+SCANNER_PREFIXES = ("Bandit", "Semgrep", "Security scan crashed", "Fine-tuned CodeBERT", "CodeBERT inference failed")
+
+
 def _sev(issue: dict) -> str:
     return str(getattr(issue["severity"], "value", issue["severity"]))
 
@@ -79,9 +83,16 @@ def check_groq() -> int:
         for w in llm_problems:
             print(f"  - {w}")
 
+    # Static scanners must have really run too: an empty/partial scan is not a clean result.
+    scanner_gaps = [w for w in report["warnings"] if w.startswith(SCANNER_PREFIXES)]
+    if scanner_gaps:
+        print("\nScanner problems (the findings above are INCOMPLETE):")
+        for w in scanner_gaps:
+            print(f"  - {w}")
+
     ok = not any(("skipped" in w or "failed" in w or "unusable" in w) for w in llm_problems)
-    ok = ok and bool(fixes) and bool(tests)
-    print("\nRESULT:", "PASS (all LLM stages produced output)" if ok else "ATTENTION (see problems above)")
+    ok = ok and bool(fixes) and bool(tests) and not scanner_gaps
+    print("\nRESULT:", "PASS (scanners and all LLM stages produced output)" if ok else "ATTENTION (see problems above)")
     return 0 if ok else 1
 
 
