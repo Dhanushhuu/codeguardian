@@ -73,24 +73,50 @@ def _run_radon_mi(source: str, filename: str) -> list[dict[str, Any]]:
 
 
 class _NestingVisitor(ast.NodeVisitor):
+    """Tracks the deepest level of nested control flow inside a function."""
+
     def __init__(self):
         self.max_depth  = 0
         self._depth     = 0
         self.worst_line = 0
 
-    def _visit_nested(self, node):
+    def _enter(self, node):
         self._depth += 1
         if self._depth > self.max_depth:
             self.max_depth  = self._depth
             self.worst_line = node.lineno
+
+    def _visit_nested(self, node):
+        self._enter(node)
         self.generic_visit(node)
         self._depth -= 1
 
-    visit_If    = _visit_nested
-    visit_For   = _visit_nested
-    visit_While = _visit_nested
-    visit_With  = _visit_nested
-    visit_Try   = _visit_nested
+    def visit_If(self, node):
+        # An `elif` is an If nested in `orelse` in the AST, but it is NOT deeper
+        # than its parent `if` — so it is visited at the parent's depth.
+        self._enter(node)
+        for stmt in node.body:
+            self.visit(stmt)
+        self._depth -= 1
+
+        orelse = node.orelse
+        if len(orelse) == 1 and isinstance(orelse[0], ast.If):
+            self.visit(orelse[0])
+        elif orelse:                      # plain `else:` block
+            self._depth += 1
+            for stmt in orelse:
+                self.visit(stmt)
+            self._depth -= 1
+
+    visit_For      = _visit_nested
+    visit_AsyncFor = _visit_nested
+    visit_While    = _visit_nested
+    visit_With     = _visit_nested
+    visit_AsyncWith = _visit_nested
+    visit_Try      = _visit_nested
+    visit_Match    = _visit_nested
+    if hasattr(ast, "TryStar"):
+        visit_TryStar = _visit_nested
 
 
 def _ast_checks(source: str, filename: str) -> list[dict[str, Any]]:

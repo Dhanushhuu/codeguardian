@@ -1,4 +1,7 @@
-# CodeBERT fine-tuning on CodeXGLUE Defect Detection (Devign) -- Colab cell
+# CodeBERT fine-tuning on CodeXGLUE Defect Detection (Devign).
+# Runs as a normal script (python finetuning/train_codebert_fixed.py) or pasted into a Colab cell.
+# Requirements: pip install -r requirements-ml.txt   (a GPU is strongly recommended)
+# Output dir: $OUTPUT_DIR, else Google Drive when running in Colab, else data/models/codebert-vulnerability-detector
 # Fixes vs. the original run:
 #   1. Model selection uses the VALIDATION split; the TEST split is used once, at the end.
 #   2. Checkpoints and results are written to Google Drive so a disconnect/interrupt loses nothing.
@@ -6,14 +9,11 @@
 #   4. Dynamic padding (faster than padding every sample to 512).
 #   5. Reports the majority-class baseline and a confusion matrix, so the numbers can be interpreted.
 
-!pip install -q transformers datasets scikit-learn torch accelerate
-
 import json, os
 from pathlib import Path
 import numpy as np
 import torch
 from datasets import load_dataset
-from google.colab import drive
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
                              precision_score, recall_score)
 from transformers import (AutoModelForSequenceClassification, AutoTokenizer,
@@ -21,10 +21,15 @@ from transformers import (AutoModelForSequenceClassification, AutoTokenizer,
                           TrainingArguments, set_seed)
 from transformers.trainer_utils import get_last_checkpoint
 
-drive.mount("/content/drive")
-
 MODEL_NAME = "microsoft/codebert-base"
-OUTPUT_DIR = "/content/drive/MyDrive/codeguardian/codebert-vulnerability-detector"
+
+OUTPUT_DIR = os.getenv("OUTPUT_DIR")
+try:                                    # only importable inside Google Colab
+    from google.colab import drive
+    drive.mount("/content/drive")
+    OUTPUT_DIR = OUTPUT_DIR or "/content/drive/MyDrive/codeguardian/codebert-vulnerability-detector"
+except ImportError:
+    OUTPUT_DIR = OUTPUT_DIR or "data/models/codebert-vulnerability-detector"
 EPOCHS, BATCH_SIZE, MAX_LENGTH, LR, SEED = 3, 8, 512, 2e-5, 42
 
 set_seed(SEED)

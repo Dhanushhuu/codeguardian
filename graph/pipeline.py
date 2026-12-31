@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from langgraph.graph import StateGraph, END
 
@@ -31,6 +31,7 @@ def node_parser(state: ReviewState) -> dict[str, Any]:
     n = len(result.get("parsed_files", []))
     return {
         "parsed_files": result["parsed_files"],
+        "warnings":     result.get("warnings", []),
         "events":       _evt("parser", f"Parsed {n} file(s)"),
     }
 
@@ -42,6 +43,7 @@ def node_security(state: ReviewState) -> dict[str, Any]:
     n = len(result.get("security_issues", []))
     return {
         "security_issues": result["security_issues"],
+        "warnings":        result.get("warnings", []),
         "events":          _evt("security", f"Found {n} security issue(s)"),
     }
 
@@ -53,6 +55,7 @@ def node_quality(state: ReviewState) -> dict[str, Any]:
     n = len(result.get("quality_issues", []))
     return {
         "quality_issues": result["quality_issues"],
+        "warnings":       result.get("warnings", []),
         "events":         _evt("quality", f"Found {n} quality issue(s)"),
     }
 
@@ -63,8 +66,9 @@ def node_fix(state: ReviewState) -> dict[str, Any]:
     result = run_fix(state)
     n = len(result.get("fixes", []))
     return {
-        "fixes":  result["fixes"],
-        "events": _evt("fix", f"Generated {n} fix(es)"),
+        "fixes":    result["fixes"],
+        "warnings": result.get("warnings", []),
+        "events":   _evt("fix", f"Generated {n} fix(es)"),
     }
 
 
@@ -74,8 +78,9 @@ def node_test_writer(state: ReviewState) -> dict[str, Any]:
     result = run_tests(state)
     n = len(result.get("tests", []))
     return {
-        "tests":  result["tests"],
-        "events": _evt("test_writer", f"Generated {n} test file(s)"),
+        "tests":    result["tests"],
+        "warnings": result.get("warnings", []),
+        "events":   _evt("test_writer", f"Generated {n} test file(s)"),
     }
 
 
@@ -122,23 +127,37 @@ def build_graph() -> StateGraph:
 
 # ─── Public entry point ───────────────────────────────────────────────────────
 
-def run_review(pr_files: list[dict], pr_url: str = "") -> dict[str, Any]:
+def run_review(
+    pr_files: list[dict],
+    pr_url: str = "",
+    on_event: Callable[[dict], None] | None = None,
+    post_comment: bool | None = None,
+    initial_warnings: list[str] | None = None,
+) -> dict[str, Any]:
     """
     Runs the full review pipeline.
 
     Args:
-        pr_files: List of PRFile-compatible dicts.
-        pr_url:   Optional GitHub PR URL for posting comments.
+        pr_files:     List of PRFile-compatible dicts.
+        pr_url:       Optional GitHub PR URL for posting comments.
+        on_event:     Optional callback invoked with each new progress event as
+                      soon as the stage that produced it finishes.
+        post_comment: Whether the reviewer may post to GitHub. Defaults to
+                      "yes when pr_url is set" (legacy behaviour). The API passes
+                      False for unauthenticated/manual reviews.
+        initial_warnings: Coverage notes produced before the pipeline starts (e.g. the
+                      webhook fetched only part of a very large PR); they end up in the report.
 
     Returns:
-        Final ReviewState dict.
+        Final ReviewState dict. On failure, ``error`` is set and ``report`` is
+        None — callers must check ``error`` rather than assuming success.
     """
     graph = build_graph()
 
     initial_state: ReviewState = {
         "review_id":       str(uuid.uuid4()),
         "pr_files":        pr_files,
-        "pr_url":          pr_url,
+        "pr_url":          pr_url if (post_comment is None or post_comment) else "",
         "parsed_files":    [],
         "security_issues": [],
         "quality_issues":  [],
@@ -146,13 +165,36 @@ def run_review(pr_files: list[dict], pr_url: str = "") -> dict[str, Any]:
         "tests":           [],
         "report":          None,
         "error":           None,
+        "warnings":        list(initial_warnings or []),
         "events":          [],
     }
 
+    emitted = 0
+    final_state: dict[str, Any] = dict(initial_state)
+
+    def _flush(state: dict[str, Any]) -> None:
+        nonlocal emitted
+        events = state.get("events", [])
+        if on_event:
+            for ev in events[emitted:]:
+                try:
+                    on_event(ev)
+                except Exception:  # a broken listener must never break a review
+                    logger.exception("[pipeline] on_event callback failed")
+        emitted = len(events)
+
     try:
-        final_state = graph.invoke(initial_state)
+        for state in graph.stream(initial_state, stream_mode="values"):
+            final_state = state
+            _flush(state)
+        if not final_state.get("report"):
+            final_state["error"] = final_state.get("error") or "Pipeline finished without producing a report"
         return final_state
     except Exception as exc:
         logger.exception("[pipeline] Review failed: %s", exc)
-        initial_state["error"] = str(exc)
-        return initial_state
+        final_state["error"] = f"{type(exc).__name__}: {exc}"
+        final_state.setdefault("events", []).append(
+            {"agent": "pipeline", "message": f"Review failed: {type(exc).__name__}", "ts": time.time()}
+        )
+        _flush(final_state)
+        return final_state
